@@ -45,6 +45,8 @@ def _suffix_of(path: str) -> str:
 class MockLLM:
     """一个确定性的假模型，行为模拟"会调工具的代码助手"。"""
 
+    name = "mock"
+
     #: 模拟网络延迟（秒），设小一点让演示流畅。
     latency = 0.05
 

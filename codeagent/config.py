@@ -192,6 +192,16 @@ class Settings:
             problems.append("max_steps 必须 >= 1")
         if not (0.0 <= float(self.temperature) <= 2.0):
             problems.append("temperature 必须位于 [0, 2]")
+        if float(self.timeout) <= 0:
+            problems.append("timeout 必须 > 0")
+        if int(self.max_retries) < 1:
+            problems.append("max_retries 必须 >= 1")
+        if int(self.max_tool_output) <= 0:
+            problems.append("max_tool_output 必须 > 0")
+        if int(self.context_token_budget) <= 0:
+            problems.append("context_token_budget 必须 > 0")
+        if float(self.command_timeout) <= 0:
+            problems.append("command_timeout 必须 > 0")
         if not self.workspace.is_dir():
             problems.append(f"工作目录不存在或不是目录：{self.workspace}")
         if problems:

@@ -84,7 +84,7 @@ python main.py --mock
 | 项目 | 要求 |
 |------|------|
 | 操作系统 | Windows 10 / 11（其余平台可从源码运行） |
-| 运行整包 | 无额外要求，`runtime\` 已自带 Python 3.12 |
+| 运行整包 | 无额外要求，`runtime\` 由 `build.cmd` 生成并自带 Python 3.12 |
 | 从源码运行 | Python ≥ 3.10 |
 | 第三方依赖 | **无**（HTTP 用 `urllib`，测试用 `unittest`） |
 | 网络 | 需要能访问所配置的模型端点 |
@@ -232,34 +232,39 @@ python main.py --mock
 ## 交付物构成
 
 ```
-code-agent\
-├── CodeReview.exe          ★ 双击这个。7.5 KB 的启动器（C# 编译）
+仓库源码（git clone 后）：
 ├── main.py                 Python 入口
-├── config.json             绑定信息（含明文密钥，首次绑定后生成）
-│
-├── codeagent\              Agent 内核（约 3.5 MB → 实际 0.5 MB，纯源码）
+├── codeagent\              Agent 内核（纯源码，零第三方依赖）
 │   ├── review_cli.py       ★ 审查模式前端：命令循环 / 渲染 / 报告保存
 │   ├── review_prompt.py    ★ 审查规程（System Prompt）
 │   ├── agent.py            ★ ReAct 主循环
+│   ├── policy.py           ★ 确定性循环护栏（重复拦截 / 失败提醒 / 步数上限）
+│   ├── providers.py        ★ 模型 Provider 抽象与工厂（openai / mock）
 │   ├── llm.py              OpenAI 兼容客户端（流式 / 重试 / 降级）
 │   ├── memory.py           上下文记忆与原子块裁剪
 │   ├── verify.py           ★ API Key 联网校验与错误分类
-│   ├── store.py            ★ config.json 读写（含只读目录降级）
+│   ├── store.py            ★ config.json 原子读写（含只读目录降级）
 │   ├── ui.py               着色 / 输入 / 宽度对齐
 │   ├── cli.py              完整助手模式（保留，非默认）
 │   ├── prompts.py / config.py / errors.py / mock_llm.py
 │   └── tools\              Tool 抽象 / 注册表 / 沙箱 / 7 个工具实现
 │
-├── runtime\                自带精简 Python 3.12（34.2 MB，660 个文件）
 ├── launcher\CodeReview.cs  启动器源码
 ├── build.ps1 / build.cmd   一键构建
-├── tests\                  208 个用例
+├── tests\                  227 个用例
 ├── README.md / DESIGN.md
 └── .gitignore / .env.example / requirements.txt
+
+运行 build.cmd 后额外生成（不随源码仓库提交）：
+├── CodeReview.exe          7.5 KB 的启动器（csc 编译）
+├── runtime\                精简 Python 3.12（34.2 MB，660 个文件）
+└── config.json             绑定信息（含明文密钥，首次绑定后生成）
 ```
 
 > 完整运行时是 164.9 MB，其中 90% 是 numpy / pandas / Pillow 这类第三方包——
 > 本 Agent 是纯标准库的，一个都不需要，所以剔掉 `site-packages` 后降到 34.2 MB。
+> 源码仓库只包含 `launcher\CodeReview.cs` 与构建脚本，`CodeReview.exe` / `runtime\`
+> 需要在本机执行 `build.cmd` 生成；`config.json` 同样不会入库（见 `.gitignore`）。
 
 ---
 
@@ -322,7 +327,7 @@ python -m unittest discover -s tests -t .
 预期输出：
 
 ```
-Ran 208 tests in 13.1s
+Ran 227 tests in 3.5s
 
 OK
 ```

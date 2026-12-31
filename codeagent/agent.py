@@ -26,6 +26,13 @@ from .config import Settings
 from .errors import AgentError, LLMError
 from .llm import LLMClient, LLMResponse, RetryEvent, ToolCall, Usage
 from .memory import ConversationMemory
+from .policy import (
+    FAILURE_STREAK_THRESHOLD,
+    REPEAT_BLOCK_THRESHOLD,
+    LoopGuard,
+    LoopPolicy,
+    Nudge,
+)
 from .prompts import (
     FORCE_ANSWER_INSTRUCTION,
     REPEAT_CALL_NUDGE,
@@ -35,13 +42,6 @@ from .prompts import (
     wrap_tool_result,
 )
 from .tools import ToolContext, ToolRegistry, ToolResult
-
-#: 同一工具连续失败多少次后提醒模型换策略。
-FAILURE_STREAK_THRESHOLD = 2
-
-#: 同一 (工具, 参数) 组合重复第几次后开始拦截。
-REPEAT_BLOCK_THRESHOLD = 3
-
 
 # --------------------------------------------------------------------------- #
 # 数据结构
@@ -221,11 +221,10 @@ class CodeAgent:
         tool_schemas = self.registry.schemas()
         steps: list[AgentStep] = []
         usage = Usage()
-        repeat_counts: dict[str, int] = {}
-        failure_streak: dict[str, int] = {}
-        warned_streaks: set[str] = set()
+        policy = LoopPolicy.from_settings(self.settings)
+        guard = LoopGuard(policy)
 
-        max_steps = max(1, int(self.settings.max_steps))
+        max_steps = policy.max_steps
 
         for step_index in range(1, max_steps + 1):
             self.hooks.step_start(step_index, max_steps)
@@ -260,20 +259,17 @@ class CodeAgent:
                 invocation = ToolInvocation(
                     call_id=call.id, name=call.name or "<unknown>", arguments=call.arguments
                 )
-                outcome = self._handle_tool_call(call, invocation, repeat_counts)
+                outcome = self._handle_tool_call(call, invocation, guard)
                 step.outcomes.append(outcome)
                 self.total_tool_calls += 1
 
-                # 失败连击统计
-                if outcome.result.ok:
-                    failure_streak.pop(call.name, None)
-                else:
-                    failure_streak[call.name] = failure_streak.get(call.name, 0) + 1
+                # 失败连击统计（由确定性护栏维护）
+                guard.record_outcome(call.name or "<unknown>", outcome.result.ok)
 
             steps.append(step)
 
             # --- 注入运行时纠偏提示 ------------------------------------ #
-            self._maybe_nudge(failure_streak, warned_streaks, repeat_counts)
+            self._maybe_nudge(guard)
 
         # ------------------------------------------------------------------ #
         # 走到这里说明用完了步数：强制收尾，保证一定有输出。
@@ -335,11 +331,10 @@ class CodeAgent:
         self,
         call: ToolCall,
         invocation: ToolInvocation,
-        repeat_counts: dict[str, int],
+        guard: LoopGuard,
     ) -> ToolOutcome:
         signature = _signature(call)
-        repeat_counts[signature] = repeat_counts.get(signature, 0) + 1
-        count = repeat_counts[signature]
+        count = guard.record_call(signature)
 
         # 模型参数无法解析：也要回一条 tool 消息占位，否则服务端会因
         # "tool_calls 没有对应的 tool 响应" 而报 400。
@@ -353,7 +348,7 @@ class CodeAgent:
             return self._record_tool_result(call, invocation, result, duration=0.0)
 
         # 重复调用抑制
-        if count >= REPEAT_BLOCK_THRESHOLD and not call.parse_error:
+        if guard.repeat_blocked(signature, count) and not call.parse_error:
             result = ToolResult.failure(
                 f"已阻止第 {count} 次完全相同的调用：{call.name} {invocation.preview()}。\n"
                 f"重复同样的调用不会产生新信息，请换参数、换工具，或直接给出最终答案。",
@@ -390,27 +385,26 @@ class CodeAgent:
     # ------------------------------------------------------------------ #
     # 纠偏提示
     # ------------------------------------------------------------------ #
-    def _maybe_nudge(
-        self,
-        failure_streak: dict[str, int],
-        warned: set[str],
-        repeat_counts: dict[str, int],
-    ) -> None:
-        # 连续失败
-        for name, count in list(failure_streak.items()):
-            if count >= FAILURE_STREAK_THRESHOLD and name not in warned:
-                warned.add(name)
-                text = TOOL_FAILURE_STREAK_NUDGE.format(tool_name=name, count=count)
-                self.memory.add_user(text)
-                self.hooks.notice(f"工具 {name} 连续失败 {count} 次，已注入纠偏提示")
+    def _maybe_nudge(self, guard: LoopGuard) -> None:
+        """把护栏产生的 Nudge 翻译成提示文本并注入上下文。"""
+        for nudge in guard.drain_nudges():
+            self._apply_nudge(nudge)
 
-        # 重复调用
-        for signature, count in repeat_counts.items():
-            if count == 2:
-                name = signature.split("|", 1)[0]
-                text = REPEAT_CALL_NUDGE.format(tool_name=name)
-                self.memory.add_user(text)
-                self.hooks.notice(f"检测到重复调用 {name}，已注入纠偏提示")
+    def _apply_nudge(self, nudge: Nudge) -> None:
+        if nudge.kind == "failure":
+            text = TOOL_FAILURE_STREAK_NUDGE.format(
+                tool_name=nudge.tool_name, count=nudge.count
+            )
+            self.memory.add_user(text)
+            self.hooks.notice(
+                f"工具 {nudge.tool_name} 连续失败 {nudge.count} 次，已注入纠偏提示"
+            )
+        elif nudge.kind == "repeat":
+            text = REPEAT_CALL_NUDGE.format(tool_name=nudge.tool_name)
+            self.memory.add_user(text)
+            self.hooks.notice(
+                f"检测到重复调用 {nudge.tool_name}，已注入纠偏提示"
+            )
 
     # ------------------------------------------------------------------ #
     # 其它

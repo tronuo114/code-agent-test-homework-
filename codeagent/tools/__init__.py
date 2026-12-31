@@ -79,7 +79,14 @@ def build_registry(
         only: 若提供，则只注册这些工具名。
         exclude: 需要排除的工具名。
     """
+    known = {tool_class.name for tool_class in DEFAULT_TOOL_CLASSES}
+    requested = set(only) if only is not None else set()
     excluded = set(exclude)
+    unknown = sorted((requested | excluded) - known)
+    if unknown:
+        raise ValueError(
+            f"未知的工具名 {unknown}；可用工具为 {sorted(known)}"
+        )
     registry = ToolRegistry()
     for tool_class in DEFAULT_TOOL_CLASSES:
         name = tool_class.name

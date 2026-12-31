@@ -157,12 +157,19 @@ class ConfigStore:
 
         last_error = ""
         for candidate in candidates:
+            tmp = candidate.with_name(candidate.name + ".tmp")
             try:
                 candidate.parent.mkdir(parents=True, exist_ok=True)
-                candidate.write_text(payload + "\n", encoding="utf-8")
+                # 原子写入：先写同目录临时文件再替换，避免中断留下半个 JSON。
+                tmp.write_text(payload + "\n", encoding="utf-8")
+                os.replace(tmp, candidate)
                 return True, candidate, ""
             except OSError as exc:
                 last_error = f"{candidate}：{exc}"
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
                 continue
         return False, candidates[-1], last_error or "未知错误"
 
