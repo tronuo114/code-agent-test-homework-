@@ -29,7 +29,11 @@ from .config import Settings
 from .errors import AgentError, ConfigError, LLMError
 from .providers import create_provider
 from .review_prompt import (
+    PLANNER_SYSTEM_PROMPT,
     REVIEW_SYSTEM_PROMPT,
+    attach_plan,
+    build_planner_instruction,
+    build_planner_task,
     build_review_instruction,
     build_review_task,
 )
@@ -51,6 +55,12 @@ HELP_TEXT = """\
   api clear              解除绑定（删除 config.json）
   model <名称>            设置模型，例如 model deepseek-chat
   url <地址>              设置接口端点，例如 url https://api.deepseek.com/v1
+  agent list             查看各角色（planner / reviewer）的独立模型配置
+  agent <角色> show      查看某个角色的实际生效配置（未单独配置的字段继承默认绑定）
+  agent <角色> api [key] 给角色单独绑定 API Key 并校验（不填 key 则隐藏输入）
+  agent <角色> url <地址> 给角色单独设置接口端点（可用不同厂商）
+  agent <角色> model <名> 给角色单独设置模型
+  agent <角色> clear     清除该角色的独立配置，回退到默认绑定
   review                 开始审查（会提示输入要审查的文件或目录路径）
   review <路径>           直接审查指定的文件或目录
   save [路径]             把上一条审查报告保存为 Markdown 文件
@@ -275,6 +285,14 @@ def _summarize_tool_result(name: str, result: ToolResult) -> str:
     return "成功"
 
 
+#: 多 Agent 流水线里的角色名：planner 预处理侦察，reviewer 主审查。
+#: 每个角色都可以单独配置 api_key / base_url / model（甚至不同厂商）。
+ROLE_NAMES = ("planner", "reviewer")
+
+#: 预处理 Agent 的步数上限（侦察要克制，避免比主审查还费 token）。
+PLANNER_MAX_STEPS = 8
+
+
 # --------------------------------------------------------------------------- #
 # 会话
 # --------------------------------------------------------------------------- #
@@ -311,6 +329,10 @@ class ReviewSession:
         self.stats = ReviewStats()
         self.agent: CodeAgent | None = None
         self.agent_workspace: Path | None = None
+        self.planner_agent: CodeAgent | None = None
+        self.planner_workspace: Path | None = None
+        self._agents: dict[str, CodeAgent] = {}
+        self._agent_workspaces: dict[str, Path] = {}
         self.last_report: str = ""
         self.last_report_target: str = ""
 
@@ -330,15 +352,28 @@ class ReviewSession:
         target = target.resolve()
         return target if target.is_dir() else target.parent
 
-    def _ensure_agent(self, workspace: Path) -> CodeAgent:
-        """构建（或复用）Agent。
+    def _reset_agents(self) -> None:
+        """绑定/角色配置变化后，丢弃所有已缓存的 Agent（密钥是构造时快照）。"""
+        self.agent = None
+        self.agent_workspace = None
+        self.planner_agent = None
+        self.planner_workspace = None
+        self._agents.clear()
+        self._agent_workspaces.clear()
 
-        工作目录变了就重建 —— 否则旧的沙箱根会把新目标挡在外面，
-        报出令人困惑的"拒绝访问工作目录之外的路径"。
+    def _ensure_agent(self, workspace: Path, role: str = "reviewer") -> CodeAgent:
+        """构建（或复用）指定角色的 Agent。
+
+        每个角色按 ``binding.for_role(role)`` 取自己的 API / 端点 / 模型；
+        工作目录变了就重建，避免旧沙箱根挡住新目标。
         """
-        if self.agent is not None and self.agent_workspace == workspace:
-            return self.agent
+        if role not in ROLE_NAMES:
+            raise ValueError(f"未知角色：{role}")
+        cached = self._agents.get(role)
+        if cached is not None and self._agent_workspaces.get(role) == workspace:
+            return cached
 
+        role_binding = self.binding.for_role(role)
         context = ToolContext(
             workspace=workspace,
             allow_write=False,  # 审查模式强制只读（双保险：工具集本身也只有读的）
@@ -347,12 +382,15 @@ class ReviewSession:
         )
         registry = build_review_registry(context)
 
+        max_steps = role_binding.max_steps
+        if role == "planner":
+            max_steps = min(max_steps, PLANNER_MAX_STEPS)
         settings = Settings(
-            api_key=self.binding.api_key,
-            base_url=self.binding.base_url,
-            model=self.binding.model,
-            temperature=self.binding.temperature,
-            max_steps=self.binding.max_steps,
+            api_key=role_binding.api_key,
+            base_url=role_binding.base_url,
+            model=role_binding.model,
+            temperature=role_binding.temperature,
+            max_steps=max_steps,
             max_tool_output=16_000,
             context_token_budget=80_000,
             allow_write=False,
@@ -362,20 +400,27 @@ class ReviewSession:
         )
 
         llm: Any = create_provider(settings, on_retry=self.renderer.on_retry)
-
         agent = CodeAgent(
             llm=llm,
             registry=registry,
             settings=settings,
             hooks=self.renderer.hooks(),
             tool_context=context,
-            system_prompt_template=REVIEW_SYSTEM_PROMPT,
+            system_prompt_template=(
+                PLANNER_SYSTEM_PROMPT if role == "planner" else REVIEW_SYSTEM_PROMPT
+            ),
         )
 
-        if self.agent is not None and self.agent_workspace != workspace:
+        if role == "reviewer" and self.agent is not None and self.agent_workspace != workspace:
             print(self.p(f"ℹ 审查目录已切换到 {workspace}，上下文已重置", "grey"))
-        self.agent = agent
-        self.agent_workspace = workspace
+        self._agents[role] = agent
+        self._agent_workspaces[role] = workspace
+        if role == "reviewer":
+            self.agent = agent
+            self.agent_workspace = workspace
+        else:
+            self.planner_agent = agent
+            self.planner_workspace = workspace
         return agent
 
     # ------------------------------------------------------------------ #
@@ -441,6 +486,9 @@ class ReviewSession:
         if command == "config":
             self.cmd_config()
             return False
+        if command == "agent":
+            self.cmd_agent(argument)
+            return False
 
         # 非命令输入：是路径就审查，否则当作自然语言的审查要求
         candidate = Path(argument or line).expanduser()
@@ -458,6 +506,7 @@ class ReviewSession:
         if argument.lower() == "clear":
             if self.store.clear():
                 self.binding = Binding()
+                self._reset_agents()
                 print(self.p("✔ 已解除绑定", "green"))
             else:
                 print(self.p("✖ 删除配置文件失败", "red"))
@@ -473,15 +522,22 @@ class ReviewSession:
         self.binding.api_key = key
         self._verify_and_save()
 
-    def _verify_and_save(self) -> None:
-        print(self.p(f"\n正在校验… （{self.binding.base_url} / {self.binding.model}）", "grey"))
-        result = verify_binding(
-            self.binding.api_key, self.binding.base_url, self.binding.model
-        )
+    def _verify_and_save(self, *, role: str | None = None) -> None:
+        """校验并保存绑定；``role`` 非空时校验/保存该角色的独立配置。"""
+        target = self.binding.for_role(role) if role else self.binding
+        prefix = f"[{role}] " if role else ""
+        print(self.p(f"\n正在校验… {prefix}（{target.base_url} / {target.model}）", "grey"))
+        result = verify_binding(target.api_key, target.base_url, target.model)
+        now = datetime.now().isoformat(timespec="seconds")
 
-        self.binding.verified = result.verified
-        self.binding.verified_at = datetime.now().isoformat(timespec="seconds")
-        self.binding.verified_note = result.message
+        if role:
+            self.binding.set_role_field(role, "verified", result.verified)
+            self.binding.set_role_field(role, "verified_at", now)
+            self.binding.set_role_field(role, "verified_note", result.message)
+        else:
+            self.binding.verified = result.verified
+            self.binding.verified_at = now
+            self.binding.verified_note = result.message
 
         if result.level == "ok":
             print(self.p(f"✔ 绑定成功：{result.message}", "green", "bold"))
@@ -506,13 +562,13 @@ class ReviewSession:
         else:
             print(self.p(f"✖ 保存失败：{error}", "red"))
 
-        # Agent 里的密钥是构造时快照的，绑定变了必须重建
-        self.agent = None
+        # Agent 里的密钥是构造时快照的，绑定/角色配置变了必须重建
+        self._reset_agents()
 
         if result.level == "fail":
             print(
                 self.p(
-                    "  提示：可先用 url / model 指令确认端点和模型名，再重新执行 api。",
+                    "  提示：可先用 url / model（或 agent <角色> url/model）确认端点和模型名，再重新执行 api。",
                     "grey",
                 )
             )
@@ -535,9 +591,106 @@ class ReviewSession:
             print(self.p(f"  已保存到 {path}", "grey"))
         else:
             print(self.p(f"  保存失败：{error}", "red"))
-        self.agent = None
+        self._reset_agents()
         if self.binding.bound:
             print(self.p("  提示：参数变了，建议重新执行 api 校验一次。", "grey"))
+
+    # -- agent：角色级独立 API / 模型配置 -------------------------------- #
+    def cmd_agent(self, argument: str) -> None:
+        parts = argument.split(None, 1)
+        if not parts or parts[0].lower() == "list":
+            self._print_roles()
+            return
+        role = parts[0].lower()
+        if role not in ROLE_NAMES:
+            print(self.p(
+                f"✖ 未知角色 {role!r}；可用角色：{', '.join(ROLE_NAMES)}", "red"))
+            return
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        sub, _, subarg = rest.partition(" ")
+        sub = sub.lower().strip()
+        subarg = subarg.strip()
+
+        if sub in {"", "show"}:
+            self._print_binding(self.binding.for_role(role), role=role)
+            if not self.binding.role_configured(role):
+                print(self.p("  （该角色未单独配置，当前全部继承默认绑定）", "grey"))
+            return
+
+        if sub == "api":
+            key = subarg
+            if not key:
+                key = ask_secret(
+                    f"请输入 {role} 角色的 API Key（输入时不显示，直接回车取消）: "
+                )
+                if not key:
+                    print(self.p("已取消。", "grey"))
+                    return
+            self.binding.set_role_field(role, "api_key", key)
+            self._verify_and_save(role=role)
+            return
+
+        if sub in {"url", "base", "baseurl", "base_url"}:
+            if not subarg:
+                print(f"当前 {role} 接口端点：{self.binding.for_role(role).base_url}")
+                return
+            self.binding.set_role_field(role, "base_url", subarg)
+            self.binding.set_role_field(role, "verified", False)
+            self.binding.set_role_field(role, "verified_at", "")
+            self.binding.set_role_field(role, "verified_note", "角色参数已修改，尚未重新校验")
+            ok, path, error = self.store.save(self.binding)
+            print(self.p(f"✔ [{role}] 接口端点已设为 {subarg}", "green"))
+            if ok:
+                print(self.p(f"  已保存到 {path}", "grey"))
+            else:
+                print(self.p(f"  保存失败：{error}", "red"))
+            self._reset_agents()
+            print(self.p(f"  提示：可用 agent {role} api 重新校验该角色的 Key。", "grey"))
+            return
+
+        if sub == "model":
+            if not subarg:
+                print(f"当前 {role} 模型：{self.binding.for_role(role).model}")
+                return
+            self.binding.set_role_field(role, "model", subarg)
+            self.binding.set_role_field(role, "verified", False)
+            self.binding.set_role_field(role, "verified_at", "")
+            self.binding.set_role_field(role, "verified_note", "角色参数已修改，尚未重新校验")
+            ok, path, error = self.store.save(self.binding)
+            print(self.p(f"✔ [{role}] 模型已设为 {subarg}", "green"))
+            if ok:
+                print(self.p(f"  已保存到 {path}", "grey"))
+            else:
+                print(self.p(f"  保存失败：{error}", "red"))
+            self._reset_agents()
+            print(self.p(f"  提示：可用 agent {role} api 重新校验该角色的 Key。", "grey"))
+            return
+
+        if sub == "clear":
+            if not self.binding.clear_role(role):
+                print(self.p(f"ℹ {role} 角色本来就没有独立配置。", "grey"))
+                return
+            ok, path, error = self.store.save(self.binding)
+            self._reset_agents()
+            print(self.p(f"✔ 已清除 [{role}] 的独立配置，回退到默认绑定", "green"))
+            if not ok:
+                print(self.p(f"  保存失败：{error}", "red"))
+            return
+
+        print(self.p(
+            f"✖ 未知的 agent 子指令 {sub!r}；用法：agent list | agent <角色> show/api/url/model/clear",
+            "red",
+        ))
+
+    def _print_roles(self) -> None:
+        print(self.p("\n角色独立配置（未单独设置的字段继承默认绑定）：", "cyan", "bold"))
+        for role in ROLE_NAMES:
+            effective = self.binding.for_role(role)
+            source = "独立配置" if self.binding.role_configured(role) else "继承默认"
+            print(
+                f"  {pad(role, 10)} = {effective.model} @ {effective.base_url} · "
+                f"Key {effective.masked_key()} · {source}"
+            )
 
     # -- review --------------------------------------------------------- #
     def cmd_review(self, argument: str) -> None:
@@ -576,27 +729,71 @@ class ReviewSession:
         task_display = _relative_to(target, workspace)
         human_display = _relative_to(target, Path.cwd())
         task = build_review_task(task_display)
-        self._run_review(task, display=human_display, workspace=workspace)
+        planner_task = build_planner_task(task_display)
+        self._run_review(task, display=human_display, workspace=workspace,
+                         planner_task=planner_task)
 
     def cmd_instruction(self, instruction: str) -> None:
         workspace = self._effective_workspace(None)
         task = build_review_instruction(instruction, str(workspace))
-        self._run_review(task, display=instruction, workspace=workspace)
+        planner_task = build_planner_instruction(instruction, str(workspace))
+        self._run_review(task, display=instruction, workspace=workspace,
+                         planner_task=planner_task)
 
-    def _run_review(self, task: str, *, display: str, workspace: Path) -> None:
-        if not self.binding.bound and not self.options.mock:
+    def _run_review(
+        self, task: str, *, display: str, workspace: Path, planner_task: str = ""
+    ) -> None:
+        review_binding = self.binding.for_role("reviewer")
+        if not review_binding.bound and not self.options.mock:
             print(self.p("✖ 还没有绑定 API Key，请先输入 api 命令。", "red"))
             return
 
-        if not self.binding.verified and self.binding.bound and self.binding.verified_note:
-            print(self.p(f"ℹ 上次校验：{self.binding.verified_note}", "grey"))
+        if not review_binding.verified and review_binding.bound and review_binding.verified_note:
+            print(self.p(f"ℹ 上次校验：{review_binding.verified_note}", "grey"))
 
-        agent = self._ensure_agent(workspace)
         print(self.p(f"\n审查目标：{display}", "cyan"))
         print(self.p(f"工作目录：{workspace}", "grey"))
 
+        # 预处理 Agent（planner）：只有配置了独立角色时才启用，可与其他角色用不同 API
+        plan_text = ""
+        if self.binding.role_configured("planner"):
+            planner_binding = self.binding.for_role("planner")
+            if not planner_binding.bound and not self.options.mock:
+                print(self.p(
+                    "⚠ 预处理 Agent（planner）没有可用的 API Key，跳过预处理，直接进行主审查。",
+                    "yellow",
+                ))
+            else:
+                try:
+                    planner_agent = self._ensure_agent(workspace, role="planner")
+                    print(self.p(
+                        f"\n▸ 预处理 Agent（planner）侦察中 · {planner_binding.model}",
+                        "cyan", "bold",
+                    ))
+                    planner_result = planner_agent.run(planner_task or task)
+                    plan_text = (planner_result.answer or "").strip()
+                    self.stats.prompt_tokens += planner_result.usage.prompt_tokens
+                    self.stats.completion_tokens += planner_result.usage.completion_tokens
+                    print(self.p(
+                        f"✔ 预处理完成：{planner_result.tool_calls} 次工具调用，"
+                        f"生成审查计划 {len(plan_text)} 字符",
+                        "grey",
+                    ))
+                except LLMError as exc:
+                    self.renderer.finish()
+                    print(self.p(
+                        f"⚠ 预处理 Agent（planner）调用失败：{exc.message}\n"
+                        "  跳过预处理，直接进行主审查。",
+                        "yellow",
+                    ))
+                    self._print_llm_hint(exc)
+                    plan_text = ""
+
+        review_task = attach_plan(task, plan_text) if plan_text else task
+        agent = self._ensure_agent(workspace, role="reviewer")
+
         try:
-            result = agent.run(task)
+            result = agent.run(review_task)
         except LLMError as exc:
             self.renderer.finish()
             print(self.p(f"\n✖ 调用模型失败：{exc.message}", "red"))
@@ -622,10 +819,10 @@ class ReviewSession:
     def _print_llm_hint(self, exc: LLMError) -> None:
         status = getattr(exc, "status_code", None)
         hints = {
-            401: "密钥无效，请重新执行 api 绑定。",
-            402: "账户余额不足。",
-            403: "该密钥没有访问当前模型的权限，可用 model 指令换一个模型。",
-            404: "端点或模型不存在，可用 url / model 指令检查。",
+            401: "密钥无效，请重新执行 api 绑定（角色可用 agent <角色> api）。",
+            402: "账户余额/预算不足：请充值，或更换有额度的 Key / 模型。",
+            403: "该密钥没有访问当前模型的权限，可用 model / agent <角色> model 换模型。",
+            404: "端点或模型不存在，可用 url / model 或 agent <角色> url/model 检查。",
             429: "触发限流，稍后重试。",
         }
         if status in hints:
@@ -646,10 +843,15 @@ class ReviewSession:
             base = Path.cwd()
             path = base / f"codereview-{stamp}.md"
 
+        reviewer_binding = self.binding.for_role("reviewer")
+        planner_line = ""
+        if self.binding.role_configured("planner"):
+            planner_line = f"- 预处理模型：`{self.binding.for_role('planner').model}`\n"
         header = (
             f"# 代码审查报告\n\n"
             f"- 审查目标：`{self.last_report_target}`\n"
-            f"- 模型：`{self.binding.model}`\n"
+            f"- 模型：`{reviewer_binding.model}`\n"
+            f"{planner_line}"
             f"- 时间：{datetime.now().isoformat(timespec='seconds')}\n"
             f"- 工具：CodeReview v{__version__}\n\n"
             f"---\n\n"
@@ -666,6 +868,7 @@ class ReviewSession:
     def cmd_config(self) -> None:
         print(self.p("\n当前配置：", "cyan", "bold"))
         self._print_binding()
+        self._print_roles()
         print(f"  {pad('max_steps', 12)} = {self.binding.max_steps}")
         print(f"  {pad('temperature', 12)} = {self.binding.temperature}")
         print(f"  {pad('运行模式', 12)} = {'离线 Mock（--mock）' if self.options.mock else '真实模型'}")
@@ -684,8 +887,10 @@ class ReviewSession:
                 )
             )
 
-    def _print_binding(self) -> None:
-        b = self.binding
+    def _print_binding(self, binding: Binding | None = None, *, role: str = "") -> None:
+        b = binding or self.binding
+        if role:
+            print(self.p(f"\n角色 [{role}] 生效配置：", "cyan", "bold"))
         status = (
             self.p("已校验通过", "green")
             if b.verified
@@ -701,12 +906,15 @@ class ReviewSession:
     # ------------------------------------------------------------------ #
     def print_banner(self) -> None:
         print(self.p(BANNER, "cyan"))
-        mode = "离线 Mock 模型" if self.options.mock else self.binding.model
+        review_binding = self.binding.for_role("reviewer")
+        mode = "离线 Mock 模型" if self.options.mock else review_binding.model
         print(f"  CodeReview v{__version__} — 代码错误审查 Agent")
         print(f"  模型    : {self.p(mode, 'bold')}")
+        if self.binding.role_configured("planner") and not self.options.mock:
+            print(f"  预处理  : {self.binding.for_role('planner').model}（planner 角色独立配置）")
         if not self.options.mock:
-            print(f"  端点    : {self.binding.base_url}")
-            print(f"  密钥    : {self.binding.masked_key()}")
+            print(f"  端点    : {review_binding.base_url}")
+            print(f"  密钥    : {review_binding.masked_key()}")
         print(f"  Python  : {platform.python_version()}")
         print(f"  程序目录: {app_dir()}")
         if not self.binding.bound and not self.options.mock:
@@ -782,6 +990,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 session.cmd_api(argument)
             elif command == "review":
                 session.cmd_review(argument)
+            elif command == "agent":
+                session.cmd_agent(argument)
             elif command in {"model", "url"}:
                 session.cmd_set("model" if command == "model" else "base_url", argument)
             elif Path(f"{command} {argument}".strip()).exists():

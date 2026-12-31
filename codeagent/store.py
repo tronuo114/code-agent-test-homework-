@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -29,6 +29,15 @@ CONFIG_FILENAME = "config.json"
 
 #: 降级目录（程序目录不可写时使用）。
 FALLBACK_DIRNAME = ".codereview"
+
+#: 角色独立配置里允许保存的字段（每个角色可单独用自己的 API / 端点 / 模型）。
+ROLE_CONFIG_FIELDS = (
+    "api_key", "base_url", "model", "temperature", "max_steps",
+    "verified", "verified_at", "verified_note",
+)
+
+#: 角色里只要覆盖了连接类字段，就不能沿用默认绑定的「已校验」结论。
+ROLE_CONNECTION_FIELDS = ("api_key", "base_url", "model")
 
 
 def app_dir() -> Path:
@@ -61,11 +70,50 @@ class Binding:
     verified_at: str = ""
     verified_note: str = ""
     saved_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
+    #: 角色级独立配置：{"planner": {"api_key": ..., "base_url": ..., "model": ...}, ...}
+    #: 未设置的字段自动回退到上面的默认绑定，因此旧配置文件完全兼容。
+    agents: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     # ------------------------------------------------------------------ #
     @property
     def bound(self) -> bool:
         return bool(self.api_key.strip())
+
+    # -- 多 Agent / 多 API 角色配置 ------------------------------------ #
+    def role_configured(self, role: str) -> bool:
+        """该角色是否有任何独立配置（没有则沿用单 Agent 默认流程）。"""
+        return bool(self.agents.get(role))
+
+    def for_role(self, role: str) -> "Binding":
+        """返回某个角色实际生效的配置：默认绑定 + 角色覆盖。
+
+        角色只要覆盖了 api_key / base_url / model 中任意一项，就视为一套
+        独立接入，不能沿用默认绑定的「已校验」结论。
+        """
+        data = {f.name: getattr(self, f.name) for f in fields(self) if f.name != "agents"}
+        merged = Binding(**data)
+        merged.agents = {}
+        overrides = self.agents.get(role) or {}
+        for key in ROLE_CONFIG_FIELDS:
+            if key not in overrides:
+                continue
+            value = overrides[key]
+            if value is None or value == "":
+                continue
+            setattr(merged, key, value)
+        if any(key in overrides for key in ROLE_CONNECTION_FIELDS) and "verified" not in overrides:
+            merged.verified = False
+            merged.verified_at = ""
+            merged.verified_note = "角色参数已修改，尚未重新校验"
+        return merged
+
+    def set_role_field(self, role: str, key: str, value: Any) -> None:
+        if key not in ROLE_CONFIG_FIELDS:
+            raise KeyError(f"未知的角色配置字段：{key}")
+        self.agents.setdefault(role, {})[key] = value
+
+    def clear_role(self, role: str) -> bool:
+        return self.agents.pop(role, None) is not None
 
     def masked_key(self) -> str:
         key = self.api_key.strip()
@@ -95,10 +143,21 @@ class Binding:
         if not isinstance(raw, dict):
             raise ValueError("配置根节点必须是 JSON 对象")
         known = {f for f in cls.__dataclass_fields__}
-        payload = {k: v for k, v in raw.items() if k in known and k != "saved_at"}
+        payload = {
+            k: v for k, v in raw.items()
+            if k in known and k not in {"saved_at", "agents"}
+        }
         binding = cls(**payload)
         if raw.get("saved_at"):
             binding.saved_at = str(raw["saved_at"])
+        raw_agents = raw.get("agents")
+        if isinstance(raw_agents, dict):
+            for role, cfg in raw_agents.items():
+                if not isinstance(role, str) or not isinstance(cfg, dict):
+                    continue
+                clean = {k: v for k, v in cfg.items() if k in ROLE_CONFIG_FIELDS}
+                if clean:
+                    binding.agents[role] = clean
         return binding
 
 
@@ -208,6 +267,7 @@ def config_precedence_hint() -> str:
 __all__ = [
     "Binding",
     "ConfigStore",
+    "ROLE_CONFIG_FIELDS",
     "app_dir",
     "fallback_config_path",
     "config_precedence_hint",

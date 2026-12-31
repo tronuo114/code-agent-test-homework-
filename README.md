@@ -8,6 +8,7 @@
 
 **核心能力**
 
+- **多 Agent 分工 + 多厂商 API**：`planner`（预处理侦察）与 `reviewer`（主审查）可各自配置不同的 API Key / 端点 / 模型，未配置的角色自动继承默认绑定。
 - **只读审查**：只注册 `list_dir` / `read_file` / `search_code`，写文件与执行命令的工具根本没注册，审查过程不会改动代码。
 - **真正的 Agent 循环**：模型自己决定先看结构、再检索定位、再精读被调函数交叉验证；带重复调用拦截、连续失败提醒与步数上限兜底。
 - **证据驱动规程**：强制 `文件:行号`、问题/影响/修复建议，明确排除风格偏好，允许如实说“没问题”。
@@ -172,9 +173,14 @@ python main.py --mock
 | 命令 | 作用 |
 |------|------|
 | `help` / `?` | 显示帮助 |
-| `api` | 绑定 API Key（提示输入 + 联网校验） |
+| `api` | 绑定默认 API Key（提示输入 + 联网校验） |
 | `api show` / `api clear` | 查看 / 解除绑定 |
-| `model <名称>` / `url <地址>` | 设置模型 / 端点 |
+| `model <名称>` / `url <地址>` | 设置默认模型 / 端点 |
+| `agent list` | 查看各角色（`planner` / `reviewer`）的独立模型配置 |
+| `agent <角色> show` | 查看某角色实际生效配置（未单独设置的字段继承默认绑定） |
+| `agent <角色> api [key]` | 给角色单独绑定 API Key 并校验（不填 key 则隐藏输入） |
+| `agent <角色> url <地址>` / `model <名称>` | 给角色单独设置端点 / 模型（可用不同厂商） |
+| `agent <角色> clear` | 清除该角色独立配置，回退到默认绑定 |
 | `review` | 审查（提示输入路径） |
 | `review <路径>` | 直接审查指定文件或目录 |
 | `save [路径]` | 把上一条审查报告保存为 Markdown |
@@ -186,6 +192,33 @@ python main.py --mock
 - 直接输入一个已存在的路径 → 等价于 `review <路径>`
 - 直接输入一句自然语言 → 按这句话的要求审查，例如
   `检查 codeagent 目录下所有 Python 文件的空值处理问题`
+
+### 多 Agent 与多厂商 API（角色独立配置）
+
+审查流程支持两个可独立配置的角色，**每个角色可以用不同厂商的 API / 端点 / 模型**：
+
+| 角色 | 职责 | 默认行为 |
+|------|------|----------|
+| `planner`（预处理 Agent） | 正式审查前只读侦察：看结构、找可疑点、给主审查生成一份聚焦的审查计划 | **未配置时跳过**，保持原来的单 Agent 流程 |
+| `reviewer`（主审查 Agent） | 按审查规程逐条核实并输出最终报告 | 使用默认绑定 |
+
+每个角色未单独设置的字段自动回退到默认 `api` / `url` / `model`。典型用法：给 `planner` 配一个便宜快速的模型，给 `reviewer` 配一个更强的模型：
+
+```text
+agent planner api sk-便宜模型的Key
+agent planner url https://dashscope.aliyuncs.com/compatible-mode/v1
+agent planner model qwen-plus
+agent reviewer api sk-强模型的Key
+agent reviewer url https://api.deepseek.com/v1
+agent reviewer model deepseek-chat
+agent list          # 查看两个角色各自生效的模型 / 端点 / 脱敏 Key
+review src          # 先 planner 侦察，再把计划交给 reviewer 审查
+```
+
+说明：
+- `planner` 最多 8 步，只注册只读工具；它生成的计划会附到主审查任务后面，并明确要求主审查**逐条用工具核实**，不能直接照抄。
+- `planner` 调用失败（Key 无效、余额不足、网络问题等）不会阻断主审查：打印原因并提示跳过预处理，继续完成审查。
+- 配置保存在 `config.json` 的 `agents` 字段里（明文 Key 的提醒同样适用）；没有 `agents` 字段的旧配置完全兼容。
 
 ---
 
@@ -264,7 +297,7 @@ python main.py --mock
 │
 ├── launcher\CodeReview.cs  启动器源码
 ├── build.ps1 / build.cmd   一键构建
-├── tests\                  230 个用例
+├── tests\                  236 个用例
 ├── README.md / DESIGN.md
 └── .gitignore / .env.example / requirements.txt
 
@@ -340,7 +373,7 @@ python -m unittest discover -s tests -t .
 预期输出：
 
 ```
-Ran 230 tests in 3.4s
+Ran 236 tests in 3.9s
 
 OK
 ```

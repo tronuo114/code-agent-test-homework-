@@ -65,6 +65,22 @@
 `review_cli.py`（代码审查），`agent.py` 只多了一个 `system_prompt_template` 参数，
 其余一行没改。
 
+### 2.1 多 Agent 角色与多 API 隔离
+
+审查流程支持两个角色，各自通过 `Binding.for_role(role)` 取生效配置：
+
+| 角色 | System Prompt | 职责 | 启用条件 |
+|------|---------------|------|----------|
+| `planner` | `PLANNER_SYSTEM_PROMPT` | 只读侦察，产出审查计划（最多 8 步） | 配置了 `agents.planner` 时 |
+| `reviewer` | `REVIEW_SYSTEM_PROMPT` | 按规程核实并输出最终报告 | 始终 |
+
+- 角色级覆盖存放在 `config.json` 的 `agents` 字段（`api_key` / `base_url` / `model` 等），
+  未设置的字段回退到默认绑定；覆盖连接字段后旧的「已校验」结论自动失效。
+- `planner` 的答案通过 `attach_plan()` 注入主审查任务，并截断到 6000 字符；
+  `planner` 失败时打印原因并回退到直接主审查，不影响最终报告。
+- 每个角色独立构造 `Settings` → `create_provider()` → `CodeAgent`，缓存按 `(role, workspace)` 隔离；
+  绑定或角色配置变化时 `_reset_agents()` 丢弃旧实例。
+
 ---
 
 ## 3. 代码审查模式的 Prompt 设计
@@ -593,7 +609,7 @@ AgentError
 
 ## 12. 测试策略
 
-230 个用例，七层：
+236 个用例，七层：
 
 | 层次 | 文件 | 关注点 |
 |------|------|--------|
@@ -603,7 +619,7 @@ AgentError
 | 工具层 | `test_tools.py` | 沙箱、参数校验、逐个工具的边界 |
 | 编排层 | `test_agent.py` | 完整循环、自纠错、防护栏、钩子 |
 | **审查模式** | `test_review.py` | 绑定存储、密钥校验分类、审查 Prompt、只读工具集、命令循环、Markdown 渲染 |
-| **加固与不变量** | `test_hardening.py` / `test_architecture_invariants.py` | Provider 工厂、LoopGuard 护栏、`Retry-After` 响应头、原子写入、只读工具边界、分层依赖与纯标准库约束 |
+| **加固与不变量** | `test_hardening.py` / `test_architecture_invariants.py` | Provider 工厂、LoopGuard 护栏、`Retry-After` 响应头、原子写入、只读工具边界、分层依赖与纯标准库约束、多 Agent 角色独立配置与 planner 回退 |
 
 三个关键手法：
 

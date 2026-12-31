@@ -262,5 +262,174 @@ class TestMemoryAndEncoding(TempWorkspaceTestCase):
         self.assertEqual(path.read_bytes().decode("gbk"), "第一行\n第二行\n")
 
 
+class TestMultiAgentRoles(TempWorkspaceTestCase):
+    def _binding(self) -> "Binding":
+        from codeagent.store import Binding
+
+        b = Binding(
+            api_key="sk-default-12345678",
+            base_url="https://api.deepseek.com/v1",
+            model="deepseek-chat",
+            verified=True,
+            verified_note="ok",
+        )
+        b.set_role_field("planner", "api_key", "sk-planner-abcdef")
+        b.set_role_field("planner", "base_url", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+        b.set_role_field("planner", "model", "qwen-plus")
+        return b
+
+    def test_role_overrides_fallback_and_persistence(self) -> None:
+        from codeagent.store import Binding, ConfigStore
+
+        b = self._binding()
+        planner = b.for_role("planner")
+        reviewer = b.for_role("reviewer")
+        self.assertEqual(planner.api_key, "sk-planner-abcdef")
+        self.assertIn("dashscope", planner.base_url)
+        self.assertEqual(planner.model, "qwen-plus")
+        # 角色覆盖了连接字段，不能沿用默认绑定的「已校验」结论
+        self.assertFalse(planner.verified)
+        # 未配置的角色继承默认绑定
+        self.assertEqual(reviewer.model, "deepseek-chat")
+        self.assertTrue(reviewer.verified)
+
+        path = self.workspace / "config.json"
+        store = ConfigStore(path)
+        ok, _, err = store.save(b)
+        self.assertTrue(ok, err)
+        restored = store.load()
+        self.assertEqual(restored.agents["planner"]["model"], "qwen-plus")
+        self.assertEqual(restored.for_role("planner").api_key, "sk-planner-abcdef")
+
+        # 只覆盖温度/步数等非连接字段时，可以继承默认绑定的校验结论
+        b.set_role_field("reviewer", "temperature", 0.0)
+        self.assertTrue(b.for_role("reviewer").verified)
+        self.assertEqual(b.for_role("reviewer").temperature, 0.0)
+
+    def test_role_unknown_fields_are_ignored_on_load(self) -> None:
+        from codeagent.store import Binding
+
+        restored = Binding.from_json({
+            "api_key": "sk-top",
+            "agents": {
+                "planner": {"model": "m1", "bogus": "x"},
+                "bad": "not-a-dict",
+            },
+        })
+        self.assertEqual(restored.agents["planner"], {"model": "m1"})
+        self.assertNotIn("bad", restored.agents)
+
+    def test_agent_commands_persist_role_config_without_echoing_key(self) -> None:
+        from unittest import mock
+
+        from codeagent.review_cli import ReviewSession, SessionOptions
+        from codeagent.store import Binding, ConfigStore
+        from codeagent.verify import VerifyResult
+
+        store = ConfigStore(self.workspace / "config.json")
+        session = ReviewSession(store, Binding(api_key="sk-top-key-123456"), SessionOptions(color=False))
+        fake = VerifyResult("ok", "校验通过，模型 qwen-plus 可正常调用", latency=0.01)
+        with mock.patch("codeagent.review_cli.verify_binding", return_value=fake) as verify:
+            out = self._quiet(session.handle, "agent planner api sk-planner-secret")
+        self.assertNotIn("sk-planner-secret", out)
+        verify.assert_called_once()
+        args, _ = verify.call_args
+        self.assertEqual(args[0], "sk-planner-secret")
+
+        loaded = store.load()
+        self.assertEqual(loaded.api_key, "sk-top-key-123456")
+        self.assertEqual(loaded.agents["planner"]["api_key"], "sk-planner-secret")
+        self.assertTrue(loaded.agents["planner"]["verified"])
+
+        self._quiet(session.handle, "agent planner model qwen-plus")
+        self._quiet(session.handle, "agent planner url https://dashscope.aliyuncs.com/compatible-mode/v1")
+        loaded = store.load()
+        self.assertEqual(loaded.agents["planner"]["model"], "qwen-plus")
+        self.assertIn("dashscope", loaded.agents["planner"]["base_url"])
+        self.assertFalse(loaded.agents["planner"]["verified"])
+
+        out = self._quiet(session.handle, "agent list")
+        self.assertIn("planner", out)
+        self.assertIn("独立配置", out)
+        out = self._quiet(session.handle, "agent planner show")
+        self.assertIn("sk-p", out)  # 脱敏后只保留前后片段
+        self.assertNotIn("sk-planner-secret", out)
+
+        out = self._quiet(session.handle, "agent planner clear")
+        self.assertIn("已清除", out)
+        self.assertNotIn("planner", store.load().agents)
+        out = self._quiet(session.handle, "agent unknown show")
+        self.assertIn("未知角色", out)
+
+    def test_planner_and_reviewer_run_with_their_own_role_settings(self) -> None:
+        from codeagent.review_cli import ReviewSession, SessionOptions
+        from codeagent.store import Binding, ConfigStore
+
+        self.write("sample.py", "def f():\n    return 1\n")
+        store = ConfigStore(self.workspace / "config.json")
+        binding = Binding(api_key="sk-top", base_url="https://api.deepseek.com/v1",
+                          model="top-model")
+        binding.set_role_field("planner", "model", "planner-model")
+        binding.set_role_field("planner", "base_url", "https://planner.example/v1")
+        binding.set_role_field("reviewer", "model", "reviewer-model")
+        binding.set_role_field("reviewer", "base_url", "https://reviewer.example/v1")
+        session = ReviewSession(store, binding, SessionOptions(color=False, mock=True))
+
+        out = self._quiet(session.handle, f"review {self.workspace / 'sample.py'}")
+
+        self.assertIn("预处理 Agent（planner）", out)
+        self.assertIsNotNone(session.planner_agent)
+        self.assertIsNotNone(session.agent)
+        self.assertEqual(session.planner_agent.settings.model, "planner-model")
+        self.assertIn("planner.example", session.planner_agent.settings.base_url)
+        self.assertEqual(session.agent.settings.model, "reviewer-model")
+        self.assertIn("reviewer.example", session.agent.settings.base_url)
+        # 预处理计划已注入主审查 Agent 的上下文
+        first_user = [m for m in session.agent.memory.raw_messages() if m["role"] == "user"][0]
+        self.assertIn("预处理 Agent（planner）的审查计划", first_user["content"])
+
+    def test_planner_failure_falls_back_to_direct_review(self) -> None:
+        from codeagent.errors import LLMError
+        from codeagent.review_cli import ReviewSession, SessionOptions
+        from codeagent.store import Binding, ConfigStore
+
+        self.write("sample.py", "x = 1\n")
+        store = ConfigStore(self.workspace / "config.json")
+        binding = Binding(api_key="sk-top", model="top-model")
+        binding.set_role_field("planner", "model", "planner-model")
+        session = ReviewSession(store, binding, SessionOptions(color=False, mock=True))
+
+        class BoomAgent:
+            def run(self, task):
+                raise LLMError("planner down")
+
+        session._agents["planner"] = BoomAgent()  # type: ignore[assignment]
+        session._agent_workspaces["planner"] = self.workspace.resolve()
+
+        out = self._quiet(session.handle, f"review {self.workspace / 'sample.py'}")
+
+        self.assertIn("跳过预处理", out)
+        self.assertTrue(session.last_report, "planner 失败后主审查仍应完成")
+        self.assertEqual(session.stats.reviews, 1)
+
+    def test_attach_plan_truncates_long_plan(self) -> None:
+        from codeagent.review_prompt import PLAN_INJECT_LIMIT, attach_plan
+
+        task = "审查 a.py"
+        self.assertEqual(attach_plan(task, ""), task)
+        attached = attach_plan(task, "x" * (PLAN_INJECT_LIMIT + 100))
+        self.assertIn("计划过长，已截断", attached)
+
+    @staticmethod
+    def _quiet(func, *args, **kwargs) -> str:
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            func(*args, **kwargs)
+        return buf.getvalue()
+
+
 if __name__ == "__main__":
     unittest.main()

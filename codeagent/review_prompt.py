@@ -137,10 +137,110 @@ def build_review_instruction(instruction: str, workspace: str) -> str:
     )
 
 
+# --------------------------------------------------------------------------- #
+# 预处理 / 规划 Agent（planner）：可独立使用另一家 API 的侦察角色
+# --------------------------------------------------------------------------- #
+PLANNER_SYSTEM_PROMPT = """\
+你是 CodeReview 的预处理/规划 Agent（planner）。你不负责给出最终审查报告，
+只负责在正式审查前做**只读侦察**，为主审查 Agent 生成一份聚焦的审查计划。
+
+# 运行环境
+- 操作系统：{os_name}
+- 工作目录：{workspace}
+- 权限：{write_mode}
+- 可用工具：
+{tool_catalog}
+
+# 第一原则：证据来自工具
+不许凭文件名猜内容，不许凭函数名猜签名；所有判断必须来自 list_dir / search_code /
+read_file 的真实返回。查不到就写"未能确认"，绝不编造。
+
+# 你要做什么
+1. 用 list_dir 了解目标结构，挑出最值得精读的源文件；
+2. 用 search_code 定位高风险模式（裸 except、eval/exec、shell=True、未加锁共享状态、
+   资源未关闭、边界条件等）；
+3. 用 read_file 快速确认关键位置的真实行号与上下文；
+4. 输出一份简洁的审查计划，帮助主审查 Agent 少走弯路，但不要替它下最终结论。
+
+# 输出格式（严格遵守）
+## 审查范围
+（检查了哪些文件/目录，跳过了什么及原因）
+
+## 重点文件与可疑点
+- `文件:行号`：可疑点 + 为什么值得进一步核实（不要写成最终问题清单）
+
+## 建议交叉验证
+（主审查 Agent 应该继续读哪些定义/调用点来确认）
+
+## 未能确认
+（信息不足的点；没有就写"无"）
+
+用中文输出；路径、标识符保持原文；不要输出最终报告格式。
+"""
+
+PLANNER_TASK_TEMPLATE = """\
+请先对以下审查目标做只读侦察，产出一份供主审查 Agent 使用的审查计划。
+
+目标：{target}
+
+要求：
+1. 先确认范围，挑出最相关的源文件，不要试图读完整个目录；
+2. 只输出审查计划（范围 / 重点可疑点 / 建议交叉验证 / 未能确认）；
+3. 不要输出最终问题清单，也不要把猜测写成事实。
+"""
+
+PLANNER_TASK_WITH_INSTRUCTION_TEMPLATE = """\
+请先按以下审查要求做只读侦察，产出一份供主审查 Agent 使用的审查计划。
+
+审查要求：{instruction}
+工作目录：{workspace}
+
+要求：只输出审查计划，不要输出最终问题清单；可疑点必须来自工具真实返回。
+"""
+
+#: 注入主审查 Agent 的预处理计划最大长度（防止挤占上下文）。
+PLAN_INJECT_LIMIT = 6000
+
+
+def build_planner_task(target: str) -> str:
+    """构造"对路径做预处理侦察"的任务消息。"""
+    return PLANNER_TASK_TEMPLATE.format(target=target)
+
+
+def build_planner_instruction(instruction: str, workspace: str) -> str:
+    """构造"按自然语言要求做预处理侦察"的任务消息。"""
+    return PLANNER_TASK_WITH_INSTRUCTION_TEMPLATE.format(
+        instruction=instruction.strip(), workspace=workspace
+    )
+
+
+def attach_plan(task: str, plan: str) -> str:
+    """把预处理 Agent 的审查计划附到主审查任务后面。"""
+    text = (plan or "").strip()
+    if not text:
+        return task
+    if len(text) > PLAN_INJECT_LIMIT:
+        text = text[:PLAN_INJECT_LIMIT] + "\n…（计划过长，已截断）"
+    return (
+        f"{task}\n\n"
+        "---\n"
+        "以下是预处理 Agent（planner）的审查计划，供你参考；"
+        "其中的可疑点仍需你用工具逐条核实，不要直接照抄或当作最终结论：\n\n"
+        f"{text}\n"
+    )
+
+
 __all__ = [
     "REVIEW_SYSTEM_PROMPT",
     "REVIEW_TASK_TEMPLATE",
     "REVIEW_INSTRUCTION_TEMPLATE",
+    "PLANNER_SYSTEM_PROMPT",
+    "PLANNER_TASK_TEMPLATE",
+    "PLANNER_TASK_WITH_INSTRUCTION_TEMPLATE",
+    "PLAN_INJECT_LIMIT",
     "build_review_task",
     "build_review_instruction",
+    "build_planner_task",
+    "build_planner_instruction",
+    "attach_plan",
 ]
