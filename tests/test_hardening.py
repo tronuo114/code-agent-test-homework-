@@ -218,5 +218,49 @@ class TestProviders(TempWorkspaceTestCase):
             providers_module._PROVIDERS.pop("dummy", None)
 
 
+class TestMemoryAndEncoding(TempWorkspaceTestCase):
+    def test_stale_tool_call_id_does_not_attach_to_later_message(self) -> None:
+        from codeagent.memory import ConversationMemory
+
+        memory = ConversationMemory("sys")
+        memory.add_assistant(
+            "",
+            [{"id": "call_1", "type": "function",
+              "function": {"name": "read_file", "arguments": "{}"}}],
+        )
+        # 缺失 tool 结果的情况下又来了普通 user 消息
+        memory.add_user("继续")
+        # 迟到的旧 tool 结果不应被并进 user 消息所在的块
+        memory.add_tool_result("call_1", "read_file", "late result")
+
+        blocks = memory._atomic_blocks()
+        self.assertEqual([len(block) for block in blocks], [1, 1, 1])
+        self.assertEqual([block[0]["role"] for block in blocks], ["assistant", "user", "tool"])
+
+    def test_edit_file_preserves_gbk_encoding(self) -> None:
+        from codeagent.tools.filesystem import EditFileTool
+
+        path = self.workspace / "gbk_file.py"
+        path.write_bytes("name = '旧值'\n".encode("gbk"))
+        tool = EditFileTool(self.make_context())
+        result = tool.execute({"path": "gbk_file.py", "old_string": "旧值", "new_string": "新值"})
+        self.assertTrue(result.ok, result.content)
+        raw = path.read_bytes()
+        self.assertEqual(raw.decode("gbk"), "name = '新值'\n")
+        # 没有被悄悄转成 UTF-8（旧值/新值在 GBK 下不是合法 UTF-8 的常见组合）
+        with self.assertRaises(UnicodeDecodeError):
+            raw.decode("utf-8")
+
+    def test_write_file_preserves_existing_encoding(self) -> None:
+        from codeagent.tools.filesystem import WriteFileTool
+
+        path = self.workspace / "legacy.txt"
+        path.write_bytes("第一行\n".encode("gbk"))
+        tool = WriteFileTool(self.make_context())
+        result = tool.execute({"path": "legacy.txt", "content": "第一行\n第二行\n"})
+        self.assertTrue(result.ok, result.content)
+        self.assertEqual(path.read_bytes().decode("gbk"), "第一行\n第二行\n")
+
+
 if __name__ == "__main__":
     unittest.main()

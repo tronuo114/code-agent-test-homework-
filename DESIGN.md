@@ -40,11 +40,12 @@
                             │ 只传 AgentHooks 回调
 ┌───────────────────────────▼──────────────────────────────┐
 │ agent.py         CodeAgent.run()  —— ReAct 主循环         │  编排层
+│ policy.py        LoopPolicy / LoopGuard 确定性护栏         │
 └───┬───────────────┬────────────────┬─────────────────────┘
     │               │                │
 ┌───▼────────┐ ┌────▼─────────┐ ┌────▼────────────────────┐
-│ memory.py  │ │ tools/       │ │ llm.py                  │  能力层
-│ 上下文      │ │ 注册表+工具   │ │ OpenAI 兼容客户端        │
+│ memory.py  │ │ tools/       │ │ providers.py 工厂        │  能力层
+│ 上下文      │ │ 注册表+工具   │ │ llm.py OpenAI 兼容客户端 │
 └────────────┘ └──────────────┘ └────┬────────────────────┘
                                       │
 ┌──────────────┬──────────────┬───────▼──────┬─────────────┐
@@ -57,7 +58,8 @@
 
 - `agent.py` 不知道 HTTP 的存在（只知道 `llm.chat(...) -> LLMResponse`）；
 - `llm.py` 不知道工具的存在（只把 `tools` 当 dict 列表透传）；
-- `tools/` 不知道 LLM 的存在（只返回 `ToolResult`）。
+- `tools/` 不知道 LLM 的存在（只返回 `ToolResult`）；
+- `review_cli.py` / `cli.py` 通过 `providers.create_provider` 拿模型，不再写 `if mock` 分支。
 
 **"换一个前端"这件事已经被验证过两次**：从 `cli.py`（通用助手）换成
 `review_cli.py`（代码审查），`agent.py` 只多了一个 `system_prompt_template` 参数，
@@ -591,7 +593,7 @@ AgentError
 
 ## 12. 测试策略
 
-227 个用例，七层：
+230 个用例，七层：
 
 | 层次 | 文件 | 关注点 |
 |------|------|--------|

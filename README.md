@@ -46,6 +46,7 @@
 - [安全说明](#安全说明)
 - [运行测试](#运行测试)
 - [常见问题](#常见问题)
+- [与 Olympus4SWE 的关系](#与-olympus4swe-的关系设计参考声明)
 - [设计文档](#设计文档)
 
 ---
@@ -251,7 +252,7 @@ python main.py --mock
 │
 ├── launcher\CodeReview.cs  启动器源码
 ├── build.ps1 / build.cmd   一键构建
-├── tests\                  227 个用例
+├── tests\                  230 个用例
 ├── README.md / DESIGN.md
 └── .gitignore / .env.example / requirements.txt
 
@@ -327,7 +328,7 @@ python -m unittest discover -s tests -t .
 预期输出：
 
 ```
-Ran 227 tests in 3.5s
+Ran 230 tests in 3.4s
 
 OK
 ```
@@ -351,6 +352,25 @@ OK
 | 审查到一半停了 | 达到 `max_steps`（默认 25），会强制基于已有信息收尾。可在 `config.json` 里调大 |
 | 中文显示成方块 | 换个等宽字体；🔴 之类的 emoji 在旧终端可能不显示，但对应的"严重"文字仍在 |
 | 报告太长看不完 | `save` 存成 Markdown 文件慢慢看 |
+
+---
+
+## 与 Olympus4SWE 的关系（设计参考声明）
+
+本项目不是独立发明的架构；本轮优化明确参考了 **Olympus4SWE**（本地参考项目，见其
+`AGENTS.md` 与 `docs/ARCHITECTURE.md`）的工程原则，只搬适合本作业体量的部分：
+
+| 借鉴点 | Olympus4SWE 的原始原则 | 本项目的落地 |
+| --- | --- | --- |
+| 确定性控制面 | 状态迁移、预算、护栏由确定性代码掌控，LLM 只做概率性输出 | `codeagent/policy.py`：`LoopPolicy` / `LoopGuard` 接管重复调用拦截、连续失败提醒、步数上限 |
+| Provider 隔离 | 仅 `providers/` 接触厂商协议，上层依赖抽象 | `codeagent/providers.py`：`ChatProvider` 协议 + `openai` / `mock` 实现 + 注册工厂；`llm.py` 只管重试/流式/降级 |
+| 架构不变量测试 | CI 用测试机械守护分层与依赖边界 | `tests/test_architecture_invariants.py`：只读审查工具边界、内核不依赖 CLI/UI、纯标准库约束 |
+| 契约与可追溯 | 强类型契约、只追加事件/证据记录 | 工具参数统一校验、结构化 `AgentResult` / `ToolResult`、绑定状态与校验结果落盘 |
+| 安全边界 | 路径沙箱、权限隔离、配置不落库 | 原有只读工具集 + `ToolContext` 路径围栏 + `config.json` 原子写入与 `.gitignore` |
+
+**明确没有照搬**（避免把作业做成缩小版 Olympus）：不引入 Pydantic / FastAPI / React /
+SQLite / 外部 AgentDriver / 多层工作流引擎；不改变原有 CLI、`--mock` 演示与纯标准库约束。
+这些取舍已在 `DESIGN.md` 中记录。
 
 ---
 

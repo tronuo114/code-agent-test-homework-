@@ -121,11 +121,19 @@ def read_text_file(path: Path) -> tuple[str, str, str]:
     return _normalize_newlines(text), encoding, newline
 
 
-def write_text_file(path: Path, text: str, newline: str = "\n") -> int:
-    """按指定换行风格写入文本，返回写入的字节数。"""
+def write_text_file(
+    path: Path, text: str, newline: str = "\n", encoding: str = "utf-8"
+) -> int:
+    """按指定换行风格与编码写入文本，返回写入的字节数。"""
     normalized = _normalize_newlines(text)
     payload = normalized.replace("\n", newline) if newline != "\n" else normalized
-    data = payload.encode("utf-8")
+    target_encoding = "utf-8" if encoding == "utf-8(replace)" else encoding
+    try:
+        data = payload.encode(target_encoding)
+    except (LookupError, UnicodeEncodeError):
+        # 原编码无法表示新内容时退回 UTF-8，避免写出损坏文件。
+        target_encoding = "utf-8"
+        data = payload.encode(target_encoding)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     return len(data)
@@ -395,13 +403,14 @@ class WriteFileTool(Tool):
 
         old_text = ""
         newline = "\n"
+        encoding = "utf-8"
         if existed:
             try:
-                old_text, _, newline = read_text_file(target)
+                old_text, encoding, newline = read_text_file(target)
             except ToolExecutionError:
                 old_text = ""
 
-        written = write_text_file(target, content, newline)
+        written = write_text_file(target, content, newline, encoding)
         new_lines = count_lines(content)
         old_lines = count_lines(old_text)
 
@@ -484,7 +493,8 @@ class EditFileTool(Tool):
         updated = text.replace(old_string, new_string) if replace_all else text.replace(
             old_string, new_string, 1
         )
-        written = write_text_file(target, updated, newline)
+        # 保持原文件编码：编辑 GBK/Big5 文件时不能悄悄改写成 UTF-8。
+        written = write_text_file(target, updated, newline, encoding)
 
         replaced = occurrences if replace_all else 1
         delta = updated.count("\n") - text.count("\n")

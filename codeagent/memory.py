@@ -198,7 +198,8 @@ class ConversationMemory:
 
             if role == "tool":
                 call_id = str(message.get("tool_call_id") or "")
-                if current and (not pending_ids or call_id in pending_ids):
+                # 只有确实属于当前 assistant.tool_calls 的结果才并入同一原子块。
+                if current and pending_ids and call_id in pending_ids:
                     current.append(message)
                     pending_ids.discard(call_id)
                     continue
@@ -206,12 +207,16 @@ class ConversationMemory:
                 if current:
                     blocks.append(current)
                     current = []
+                pending_ids.clear()
                 blocks.append([message])
                 continue
 
             if current:
                 blocks.append(current)
                 current = []
+            # 普通消息会开启新块；上一轮 assistant 未闭合的 tool_call_id 到此失效，
+            # 否则后续迟到的 tool 消息会被错误地挂到当前消息块上。
+            pending_ids.clear()
             current = [message]
 
         if current:
