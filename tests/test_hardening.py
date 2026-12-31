@@ -420,6 +420,104 @@ class TestMultiAgentRoles(TempWorkspaceTestCase):
         attached = attach_plan(task, "x" * (PLAN_INJECT_LIMIT + 100))
         self.assertIn("计划过长，已截断", attached)
 
+    def test_two_roles_call_two_different_endpoints_end_to_end(self) -> None:
+        """用两个本地假端点验证：planner / reviewer 真的各自走自己的 URL/Key/Model。"""
+        import json as _json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        from codeagent.review_cli import ReviewSession, SessionOptions
+        from codeagent.store import Binding, ConfigStore
+
+        self.write("target.py", "def f():\n    return 1\n")
+        captured: dict[str, list[dict]] = {"planner": [], "reviewer": []}
+
+        def make_handler(role: str, answer: str):
+            class Handler(BaseHTTPRequestHandler):
+                def do_POST(self):  # noqa: N802
+                    length = int(self.headers.get("Content-Length", "0"))
+                    payload = _json.loads(self.rfile.read(length).decode("utf-8"))
+                    captured[role].append({
+                        "path": self.path,
+                        "auth": self.headers.get("Authorization", ""),
+                        "model": payload.get("model"),
+                        "messages": payload.get("messages", []),
+                    })
+                    if payload.get("stream"):
+                        chunk = _json.dumps({
+                            "model": payload.get("model"),
+                            "choices": [{"delta": {"content": answer}, "finish_reason": "stop"}],
+                        }, ensure_ascii=False)
+                        body = f"data: {chunk}\n\ndata: [DONE]\n\n".encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    body = _json.dumps({
+                        "model": payload.get("model"),
+                        "choices": [{"message": {"content": answer}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                    }, ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *args):  # noqa: D401 - 静默测试日志
+                    return
+
+            return Handler
+
+        servers = []
+        threads = []
+        for role, answer in (("planner", "## 审查范围\n计划：重点看 target.py 的返回值"),
+                             ("reviewer", "## 审查结论\n未发现明显缺陷")):
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(role, answer))
+            server.daemon_threads = True
+            servers.append(server)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            threads.append(t)
+
+        try:
+            planner_url = f"http://127.0.0.1:{servers[0].server_port}/v1"
+            reviewer_url = f"http://127.0.0.1:{servers[1].server_port}/v1"
+            binding = Binding(api_key="sk-top", model="top-model",
+                              base_url="https://unused.invalid/v1")
+            binding.set_role_field("planner", "api_key", "sk-planner-key")
+            binding.set_role_field("planner", "base_url", planner_url)
+            binding.set_role_field("planner", "model", "planner-model")
+            binding.set_role_field("reviewer", "api_key", "sk-reviewer-key")
+            binding.set_role_field("reviewer", "base_url", reviewer_url)
+            binding.set_role_field("reviewer", "model", "reviewer-model")
+            session = ReviewSession(
+                ConfigStore(self.workspace / "config.json"), binding,
+                SessionOptions(color=False, mock=False),
+            )
+            self._quiet(session.handle, f"review {self.workspace / 'target.py'}")
+
+            self.assertEqual(len(captured["planner"]), 1)
+            self.assertEqual(len(captured["reviewer"]), 1)
+            p_req = captured["planner"][0]
+            r_req = captured["reviewer"][0]
+            self.assertEqual(p_req["auth"], "Bearer sk-planner-key")
+            self.assertEqual(p_req["model"], "planner-model")
+            self.assertEqual(r_req["auth"], "Bearer sk-reviewer-key")
+            self.assertEqual(r_req["model"], "reviewer-model")
+            self.assertEqual(p_req["path"], "/v1/chat/completions")
+            self.assertEqual(r_req["path"], "/v1/chat/completions")
+            self.assertIn("只读侦察", p_req["messages"][-1]["content"])
+            self.assertIn("计划：重点看 target.py 的返回值", r_req["messages"][-1]["content"])
+            self.assertTrue(session.last_report)
+            self.assertIn("未发现明显缺陷", session.last_report)
+        finally:
+            for server in servers:
+                server.shutdown()
+                server.server_close()
+
     @staticmethod
     def _quiet(func, *args, **kwargs) -> str:
         import io

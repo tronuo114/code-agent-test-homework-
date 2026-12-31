@@ -609,7 +609,7 @@ AgentError
 
 ## 12. 测试策略
 
-236 个用例，七层：
+237 个用例，七层：
 
 | 层次 | 文件 | 关注点 |
 |------|------|--------|
@@ -619,7 +619,7 @@ AgentError
 | 工具层 | `test_tools.py` | 沙箱、参数校验、逐个工具的边界 |
 | 编排层 | `test_agent.py` | 完整循环、自纠错、防护栏、钩子 |
 | **审查模式** | `test_review.py` | 绑定存储、密钥校验分类、审查 Prompt、只读工具集、命令循环、Markdown 渲染 |
-| **加固与不变量** | `test_hardening.py` / `test_architecture_invariants.py` | Provider 工厂、LoopGuard 护栏、`Retry-After` 响应头、原子写入、只读工具边界、分层依赖与纯标准库约束、多 Agent 角色独立配置与 planner 回退 |
+| **加固与不变量** | `test_hardening.py` / `test_architecture_invariants.py` | Provider 工厂、LoopGuard 护栏、`Retry-After` 响应头、原子写入、只读工具边界、分层依赖与纯标准库约束、多 Agent 角色独立配置、planner 回退与双本地端点端到端路由 |
 
 三个关键手法：
 

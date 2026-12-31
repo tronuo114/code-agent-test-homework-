@@ -281,8 +281,9 @@ review src          # 先 planner 侦察，再把计划交给 reviewer 审查
 仓库源码（git clone 后）：
 ├── main.py                 Python 入口
 ├── codeagent\              Agent 内核（纯源码，零第三方依赖）
-│   ├── review_cli.py       ★ 审查模式前端：命令循环 / 渲染 / 报告保存
-│   ├── review_prompt.py    ★ 审查规程（System Prompt）
+│   ├── review_cli.py       ★ 审查模式前端：命令循环 / 角色配置 / 报告保存
+│   ├── review_ui.py        ★ 终端渲染：Markdown 着色 / 钩子输出 / 统计
+│   ├── review_prompt.py    ★ 审查规程与 planner 规划 Prompt
 │   ├── agent.py            ★ ReAct 主循环
 │   ├── policy.py           ★ 确定性循环护栏（重复拦截 / 失败提醒 / 步数上限）
 │   ├── providers.py        ★ 模型 Provider 抽象与工厂（openai / mock）
@@ -297,7 +298,7 @@ review src          # 先 planner 侦察，再把计划交给 reviewer 审查
 │
 ├── launcher\CodeReview.cs  启动器源码
 ├── build.ps1 / build.cmd   一键构建
-├── tests\                  236 个用例
+├── tests\                  237 个用例
 ├── README.md / DESIGN.md
 └── .gitignore / .env.example / requirements.txt
 
@@ -373,7 +374,7 @@ python -m unittest discover -s tests -t .
 预期输出：
 
 ```
-Ran 236 tests in 3.9s
+Ran 237 tests in 4.0s
 
 OK
 ```
