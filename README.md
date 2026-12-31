@@ -180,6 +180,7 @@ python main.py --mock
 | `agent <角色> show` | 查看某角色实际生效配置（未单独设置的字段继承默认绑定） |
 | `agent <角色> api [key]` | 给角色单独绑定 API Key 并校验（不填 key 则隐藏输入） |
 | `agent <角色> url <地址>` / `model <名称>` | 给角色单独设置端点 / 模型（可用不同厂商） |
+| `agent <角色> temperature <0-2>` | 给角色单独设置温度（部分厂商模型只接受特定值，如 1） |
 | `agent <角色> clear` | 清除该角色独立配置，回退到默认绑定 |
 | `review` | 审查（提示输入路径） |
 | `review <路径>` | 直接审查指定文件或目录 |
@@ -208,6 +209,7 @@ python main.py --mock
 agent planner api sk-便宜模型的Key
 agent planner url https://dashscope.aliyuncs.com/compatible-mode/v1
 agent planner model qwen-plus
+agent planner temperature 1.0   # 部分厂商模型只接受特定温度，可按角色覆盖
 agent reviewer api sk-强模型的Key
 agent reviewer url https://api.deepseek.com/v1
 agent reviewer model deepseek-chat

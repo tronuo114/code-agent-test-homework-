@@ -343,9 +343,13 @@ class TestMultiAgentRoles(TempWorkspaceTestCase):
 
         self._quiet(session.handle, "agent planner model qwen-plus")
         self._quiet(session.handle, "agent planner url https://dashscope.aliyuncs.com/compatible-mode/v1")
+        self._quiet(session.handle, "agent planner temperature 1.0")
+        out = self._quiet(session.handle, "agent planner temperature 9")
+        self.assertIn("[0, 2]", out)
         loaded = store.load()
         self.assertEqual(loaded.agents["planner"]["model"], "qwen-plus")
         self.assertIn("dashscope", loaded.agents["planner"]["base_url"])
+        self.assertEqual(loaded.agents["planner"]["temperature"], 1.0)
         self.assertFalse(loaded.agents["planner"]["verified"])
 
         out = self._quiet(session.handle, "agent list")

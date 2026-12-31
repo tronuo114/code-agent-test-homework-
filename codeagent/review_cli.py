@@ -65,6 +65,7 @@ HELP_TEXT = """\
   agent <角色> api [key] 给角色单独绑定 API Key 并校验（不填 key 则隐藏输入）
   agent <角色> url <地址> 给角色单独设置接口端点（可用不同厂商）
   agent <角色> model <名> 给角色单独设置模型
+  agent <角色> temperature <0-2> 给角色单独设置温度（部分模型只接受特定值）
   agent <角色> clear     清除该角色的独立配置，回退到默认绑定
   review                 开始审查（会提示输入要审查的文件或目录路径）
   review <路径>           直接审查指定的文件或目录
@@ -479,6 +480,28 @@ class ReviewSession:
             print(self.p(f"  提示：可用 agent {role} api 重新校验该角色的 Key。", "grey"))
             return
 
+        if sub in {"temperature", "temp"}:
+            if not subarg:
+                print(f"当前 {role} 温度：{self.binding.for_role(role).temperature}")
+                return
+            try:
+                value = float(subarg)
+            except ValueError:
+                print(self.p(f"✖ 温度必须是数字：{subarg!r}", "red"))
+                return
+            if not (0.0 <= value <= 2.0):
+                print(self.p("✖ 温度必须位于 [0, 2] 区间", "red"))
+                return
+            self.binding.set_role_field(role, "temperature", value)
+            ok, path, error = self.store.save(self.binding)
+            print(self.p(f"✔ [{role}] 温度已设为 {value}", "green"))
+            if ok:
+                print(self.p(f"  已保存到 {path}", "grey"))
+            else:
+                print(self.p(f"  保存失败：{error}", "red"))
+            self._reset_agents()
+            return
+
         if sub == "clear":
             if not self.binding.clear_role(role):
                 print(self.p(f"ℹ {role} 角色本来就没有独立配置。", "grey"))
@@ -491,7 +514,7 @@ class ReviewSession:
             return
 
         print(self.p(
-            f"✖ 未知的 agent 子指令 {sub!r}；用法：agent list | agent <角色> show/api/url/model/clear",
+            f"✖ 未知的 agent 子指令 {sub!r}；用法：agent list | agent <角色> show/api/url/model/temperature/clear",
             "red",
         ))
 
