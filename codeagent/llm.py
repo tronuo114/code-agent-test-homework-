@@ -160,6 +160,9 @@ class UrllibTransport:
                 status_code=exc.code,
                 body=detail,
                 retryable=exc.code in RETRYABLE_STATUS,
+                retry_after=_parse_retry_after_header(
+                    exc.headers.get("Retry-After") if exc.headers else None
+                ),
             ) from exc
         except TimeoutError as exc:
             raise LLMTimeoutError(f"请求超时（>{timeout:g}s）：{url}") from exc
@@ -221,6 +224,8 @@ def _http_error_message(code: int, detail: str) -> str:
 # --------------------------------------------------------------------------- #
 class LLMClient:
     """OpenAI 兼容 Chat Completions 客户端。"""
+
+    name = "openai"
 
     def __init__(
         self,
@@ -298,10 +303,11 @@ class LLMClient:
             payload["tool_choice"] = tool_choice or "auto"
         return payload
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, stream: bool) -> dict[str, str]:
+        """按本次请求**实际**是否流式设置 Accept，而不是配置默认值。"""
         return {
             "Content-Type": "application/json",
-            "Accept": "text/event-stream" if self.settings.stream else "application/json",
+            "Accept": "text/event-stream" if stream else "application/json",
             "Authorization": f"Bearer {self.settings.api_key}",
             "User-Agent": "code-agent/1.0 (+stdlib-urllib)",
         }
@@ -416,7 +422,7 @@ class LLMClient:
     # -- 重试 ---------------------------------------------------------- #
     def _request_with_retry(self, payload: dict[str, Any], *, stream: bool) -> Any:
         url = self.settings.chat_endpoint
-        headers = self._headers()
+        headers = self._headers(stream)
         attempts = max(1, int(self.settings.max_retries))
         last_error: LLMError | None = None
 
@@ -446,7 +452,14 @@ class LLMClient:
 
     @staticmethod
     def _backoff_delay(attempt: int, error: LLMError) -> float:
-        """指数退避 + 抖动；若服务端给了 Retry-After 则优先采用。"""
+        """指数退避 + 抖动；若服务端给了 Retry-After 则优先采用。
+
+        优先级：HTTP 响应头 ``Retry-After`` > 响应体里的 ``retry_after`` 字段 >
+        本地指数退避。
+        """
+        header_hint = getattr(error, "retry_after", None)
+        if isinstance(header_hint, (int, float)):
+            return min(max(0.0, float(header_hint)), 30.0)
         body = getattr(error, "body", "") or ""
         hint = _parse_retry_after(body)
         if hint is not None:
@@ -583,6 +596,34 @@ def _sse_payload(line: str) -> str | None:
     if line.startswith("data:"):
         return line[len("data:") :].strip()
     return None
+
+
+def _parse_retry_after_header(value: str | None) -> float | None:
+    """解析 HTTP ``Retry-After`` 响应头：支持秒数与 HTTP-date 两种格式。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            from email.utils import parsedate_to_datetime
+
+            target = parsedate_to_datetime(text)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if target is None:
+            return None
+        if target.tzinfo is None:
+            from datetime import timezone
+
+            target = target.replace(tzinfo=timezone.utc)
+        from datetime import datetime
+
+        return max(0.0, (target - datetime.now(target.tzinfo)).total_seconds())
+    return max(0.0, seconds)
 
 
 def _parse_retry_after(body: str) -> float | None:

@@ -27,7 +27,7 @@ from . import __version__
 from .agent import AgentHooks, AgentResult, CodeAgent, ToolInvocation
 from .config import Settings
 from .errors import AgentError, ConfigError, LLMError
-from .llm import LLMClient
+from .providers import create_provider
 from .review_prompt import (
     REVIEW_SYSTEM_PROMPT,
     build_review_instruction,
@@ -361,12 +361,7 @@ class ReviewSession:
             mock=self.options.mock,
         )
 
-        if self.options.mock:
-            from .mock_llm import MockLLM
-
-            llm: Any = MockLLM(settings)
-        else:
-            llm = LLMClient(settings, on_retry=self.renderer.on_retry)
+        llm: Any = create_provider(settings, on_retry=self.renderer.on_retry)
 
         agent = CodeAgent(
             llm=llm,

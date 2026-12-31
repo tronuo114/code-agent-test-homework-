@@ -18,7 +18,8 @@ from typing import Any, Sequence
 from .agent import AgentHooks, AgentResult, CodeAgent, ToolInvocation
 from .config import Settings, default_dotenv_path
 from .errors import AgentError, ConfigError, LLMError
-from .llm import LLMClient, RetryEvent
+from .llm import RetryEvent
+from .providers import create_provider
 from .tools import ToolContext, ToolResult, build_default_registry
 from .ui import Palette as _Palette
 from .ui import configure_stdio
@@ -259,12 +260,7 @@ def build_agent(settings: Settings, renderer: TerminalRenderer) -> CodeAgent:
     )
     registry = build_default_registry(context)
 
-    if settings.mock:
-        from .mock_llm import MockLLM
-
-        llm: Any = MockLLM(settings)
-    else:
-        llm = LLMClient(settings, on_retry=renderer.on_retry)
+    llm: Any = create_provider(settings, on_retry=renderer.on_retry)
 
     memory = None  # 交给 CodeAgent 构造（system prompt 需要工具目录）
     agent = CodeAgent(

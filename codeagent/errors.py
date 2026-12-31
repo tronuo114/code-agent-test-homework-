@@ -58,11 +58,14 @@ class LLMHTTPError(LLMError):
         status_code: int | None = None,
         body: str = "",
         retryable: bool = False,
+        retry_after: float | None = None,
     ) -> None:
         super().__init__(message, status_code=status_code, body=body)
         self.status_code = status_code
         self.body = body
         self.retryable = retryable
+        #: 服务端通过 ``Retry-After`` 响应头给出的等待秒数（若有）。
+        self.retry_after = retry_after
 
 
 class LLMTimeoutError(LLMError):
